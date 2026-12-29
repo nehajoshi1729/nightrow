@@ -7,7 +7,7 @@ Original streaming site: browse rows, title pages, licensed playback, and search
 - Home rows from [TMDB](https://www.themoviedb.org/) (posters and metadata)
 - Play: YouTube trailers, plus a Creative Commons **Open films** row (HTML5 MP4 over HTTP)
 - Typed search (SQLite FTS + TMDB) and fuzzy mood search
-- Mic: WebRTC `getUserMedia` + Web Speech API (typing always works)
+- Mic: WebRTC `getUserMedia` + in-browser Whisper (audio stays on device; typing always works)
 - My List and continue watching, stored locally in SQLite
 - HTTP only for video. No WebSockets. WebRTC is the mic, not the player.
 
@@ -22,7 +22,9 @@ npm install
 npm run dev
 ```
 
-Open [http://127.0.0.1:3000](http://127.0.0.1:3000).
+Open [http://127.0.0.1:3000](http://127.0.0.1:3000) in Chrome, Edge, Firefox, or Safari (not an in-app preview).
+
+Click ● in the search bar, allow the microphone, speak a short phrase, then pause (or click ■). The first time, the tab downloads a small English voice model (~40 MB) from Hugging Face and caches it. After that, search should fill in and open `/search` without Enter.
 
 Optional `XAI_API_KEY` improves spoken-query parsing. Without it, a local mood map still works.
 

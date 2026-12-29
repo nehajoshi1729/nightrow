@@ -2,30 +2,17 @@
 
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
+import { cleanTranscript, concatFloat32, rms, to16kMono } from "@/lib/mic-audio";
 
-type SpeechRec = {
-  lang: string;
-  interimResults: boolean;
-  continuous: boolean;
-  onresult: ((ev: { results: { isFinal: boolean; 0: { transcript: string } }[] }) => void) | null;
-  onerror: ((ev: { error: string }) => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-};
+const SPEECH = 0.015;
+const HANG = 0.008;
+const SILENCE_MS = 1200;
+const MAX_MS = 12000;
+const MIN_MS = 400;
 
-function getRecognizer(): SpeechRec | null {
-  const w = window as unknown as {
-    SpeechRecognition?: new () => SpeechRec;
-    webkitSpeechRecognition?: new () => SpeechRec;
-  };
-  const Ctor = w.SpeechRecognition || w.webkitSpeechRecognition;
-  return Ctor ? new Ctor() : null;
-}
+type Phase = "idle" | "listening" | "working";
 
-const PHRASES = [
-  "cozy", "funny", "thriller", "comedy", "nineties", "science fiction", "animation",
-];
+type Capture = { stop: () => void; abort: () => void };
 
 export function MicSearch({
   value,
@@ -34,110 +21,184 @@ export function MicSearch({
   value: string;
   onTranscript: (q: string, isFinal: boolean) => void;
 }) {
-  const [listening, setListening] = useState(false);
-  const [level, setLevel] = useState(0);
+  const [phase, setPhase] = useState<Phase>("idle");
+  const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-  const recRef = useRef<SpeechRec | null>(null);
-  const ctxRef = useRef<AudioContext | null>(null);
-  const rafRef = useRef<number>(0);
+  const capture = useRef<Capture | null>(null);
+  const submitted = useRef(false);
 
-  function stopTracks() {
-    streamRef.current?.getTracks().forEach((t) => t.stop());
-    streamRef.current = null;
-    ctxRef.current?.close().catch(() => undefined);
-    ctxRef.current = null;
-    if (rafRef.current) cancelAnimationFrame(rafRef.current);
-    setLevel(0);
-    setListening(false);
+  function release() {
+    capture.current?.abort();
+    capture.current = null;
   }
 
-  useEffect(() => () => stopTracks(), []);
+  useEffect(() => () => release(), []);
+
+  function warmModel() {
+    void import("@/lib/whisper").then((m) => m.preloadWhisper());
+  }
+
+  async function transcribe(pcm: Float32Array, sampleRate: number, heard: boolean) {
+    if (submitted.current) return;
+    submitted.current = true;
+    capture.current = null;
+    if (!heard || pcm.length < sampleRate * 0.2) {
+      setPhase("idle");
+      setStatus(null);
+      setError("Didn't catch that. Click ● and speak after Listening…");
+      return;
+    }
+
+    setPhase("working");
+    setStatus("Turning speech into text…");
+    try {
+      const { transcribeMic, setWhisperProgress } = await import("@/lib/whisper");
+      setWhisperProgress((msg) => setStatus(msg));
+      const audio = await to16kMono(pcm, sampleRate);
+      await new Promise((r) => setTimeout(r, 30));
+      const text = cleanTranscript(await transcribeMic(audio));
+      setWhisperProgress(null);
+      setPhase("idle");
+      setStatus(null);
+      if (!text) {
+        setError("Didn't catch that. Click ● and speak a bit louder.");
+        return;
+      }
+      onTranscript(text, true);
+    } catch (e) {
+      setPhase("idle");
+      setStatus(null);
+      const msg = e instanceof Error ? e.message : "";
+      if (/not allowed|permission|NotAllowed/i.test(msg)) {
+        setError("Mic blocked. Allow it in the address-bar icon, then click ● again.");
+      } else {
+        setError("Voice engine failed. Check the network (first use downloads a small model), then click ● again.");
+      }
+    }
+  }
 
   async function toggle() {
     setError(null);
-    if (listening) {
-      recRef.current?.stop();
-      stopTracks();
+    if (phase === "working") return;
+    if (phase === "listening") {
+      capture.current?.stop();
       return;
     }
+
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setError("Voice needs Chrome, Edge, Firefox, or Safari. Type instead.");
+      return;
+    }
+
+    submitted.current = false;
+    setPhase("listening");
+    setStatus("Listening… speak now");
+    warmModel();
+
+    let stream: MediaStream;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
+      stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 },
       });
-      streamRef.current = stream;
-      const ctx = new AudioContext();
-      ctxRef.current = ctx;
-      const source = ctx.createMediaStreamSource(stream);
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
-      source.connect(analyser);
-      const data = new Uint8Array(analyser.frequencyBinCount);
-      const tick = () => {
-        analyser.getByteTimeDomainData(data);
-        let sum = 0;
-        for (const n of data) {
-          const v = (n - 128) / 128;
-          sum += v * v;
-        }
-        setLevel(Math.min(1, Math.sqrt(sum / data.length) * 4));
-        rafRef.current = requestAnimationFrame(tick);
-      };
-      tick();
-
-      const rec = getRecognizer();
-      if (!rec) {
-        setError("Speech is not available here. Type instead.");
-        setListening(true);
-        return;
+    } catch (e) {
+      setPhase("idle");
+      setStatus(null);
+      const name = e instanceof DOMException ? e.name : "";
+      if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+        setError("Mic blocked. Allow it in the address-bar icon, then click ● again.");
+      } else if (name === "NotFoundError") {
+        setError("No microphone found. Type instead.");
+      } else {
+        setError("Can't reach the mic. Quit Zoom/Meet, then try again.");
       }
-      rec.lang = "en-US";
-      rec.interimResults = true;
-      rec.continuous = false;
-      rec.onresult = (ev) => {
-        const last = ev.results[ev.results.length - 1];
-        const text = last?.[0]?.transcript ?? "";
-        const isFinal = Boolean(last?.isFinal);
-        if (text) onTranscript(text, isFinal);
-        if (isFinal) {
-          rec.stop();
-          stopTracks();
-        }
-      };
-      rec.onerror = (ev) => {
-        if (ev.error !== "aborted") setError(ev.error === "not-allowed" ? "Mic blocked. Type instead." : ev.error);
-        stopTracks();
-      };
-      rec.onend = () => stopTracks();
-      recRef.current = rec;
-      rec.start();
-      setListening(true);
-    } catch {
-      setError("Mic blocked. Type instead.");
-      stopTracks();
+      return;
     }
+
+    const ctx = new AudioContext();
+    await ctx.resume();
+    const sampleRate = ctx.sampleRate;
+    const source = ctx.createMediaStreamSource(stream);
+    const processor = ctx.createScriptProcessor(4096, 1, 1);
+    const mute = ctx.createGain();
+    mute.gain.value = 0;
+    const chunks: Float32Array[] = [];
+    let heard = false;
+    let lastSpeech = 0;
+    const started = performance.now();
+    let stopped = false;
+
+    function shutdown(): Float32Array {
+      if (stopped) return concatFloat32(chunks);
+      stopped = true;
+      try {
+        processor.disconnect();
+        source.disconnect();
+        mute.disconnect();
+      } catch {
+        /* already disconnected */
+      }
+      void ctx.close();
+      for (const t of stream.getTracks()) t.stop();
+      return concatFloat32(chunks);
+    }
+
+    processor.onaudioprocess = (ev) => {
+      if (stopped) return;
+      const data = ev.inputBuffer.getChannelData(0);
+      chunks.push(new Float32Array(data));
+      const level = rms(data);
+      const now = performance.now();
+      if (level >= SPEECH) {
+        heard = true;
+        lastSpeech = now;
+      } else if (heard && level >= HANG) {
+        lastSpeech = now;
+      }
+      const elapsed = now - started;
+      if ((heard && now - lastSpeech >= SILENCE_MS && elapsed >= MIN_MS) || elapsed >= MAX_MS) {
+        void transcribe(shutdown(), sampleRate, heard);
+      }
+    };
+
+    source.connect(processor);
+    processor.connect(mute);
+    mute.connect(ctx.destination);
+
+    capture.current = {
+      abort: () => {
+        shutdown();
+      },
+      stop: () => {
+        void transcribe(shutdown(), sampleRate, heard);
+      },
+    };
   }
 
+  const listening = phase === "listening";
+  const working = phase === "working";
+
   return (
-    <div className="flex items-center gap-2">
+    <div className="flex min-w-0 items-center gap-2">
       <button
         type="button"
         onClick={() => void toggle()}
+        onMouseEnter={warmModel}
+        disabled={working}
         aria-pressed={listening}
-        aria-label={listening ? "Stop listening" : "Search by voice"}
-        className={`relative flex h-9 w-9 items-center justify-center rounded-full border ${
-          listening ? "border-amber-200 bg-amber-200/20" : "border-white/20 hover:bg-white/10"
-        }`}
+        aria-label={listening ? "Stop listening" : working ? "Transcribing" : "Search by voice"}
+        className={`relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full border ${
+          listening || working ? "border-amber-200 bg-amber-200/20" : "border-white/20 hover:bg-white/10"
+        } disabled:opacity-60`}
       >
         <span
-          className="absolute inset-1 rounded-full bg-amber-200/30"
-          style={{ transform: `scale(${0.4 + level * 0.8})`, opacity: listening ? 1 : 0 }}
+          className={`absolute inset-1 rounded-full bg-amber-200/30 ${listening || working ? "animate-pulse" : "opacity-0"}`}
         />
         <span className="relative text-sm">{listening ? "■" : "●"}</span>
       </button>
-      {error ? <span className="max-w-[12rem] truncate text-xs text-red-300">{error}</span> : null}
+      {listening ? <span className="shrink-0 text-xs text-amber-200">Listening… speak, then pause</span> : null}
+      {working ? <span className="max-w-[18rem] shrink-0 text-xs text-amber-200">{status}</span> : null}
+      {error ? <span className="max-w-[18rem] text-xs text-red-300">{error}</span> : null}
       <span className="sr-only">{value}</span>
-      <span className="hidden">{PHRASES.join(" ")}</span>
     </div>
   );
 }
