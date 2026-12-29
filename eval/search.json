@@ -1,0 +1,5 @@
+[
+  { "q": "Big Buck Bunny", "must": ["cc:bunny"], "kind": "title" },
+  { "q": "The Matrix", "kind": "title" },
+  { "q": "cozy rainy low plot", "kind": "mood" }
+]

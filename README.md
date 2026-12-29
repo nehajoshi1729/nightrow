@@ -31,3 +31,17 @@ Optional `XAI_API_KEY` improves spoken-query parsing. Without it, a local mood m
 - `npm run dev` — development server
 - `npm run build` / `npm start` — production
 - `npm test` — parser and search eval fixtures
+- `npm run test:e2e` — Playwright clone + typed-search fallback (needs Chromium: `npx playwright install chromium`)
+
+## Optional Chroma (fuzzy vibe)
+
+Does **not** embed TMDB overviews. Indexes owned vibe strings from SQLite.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r retrieve/requirements.txt
+python retrieve/ingest.py
+```
+
+Search still works without this (FTS + TMDB + token overlap).

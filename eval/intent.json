@@ -1,0 +1,18 @@
+[
+  {
+    "q": "cozy funny 90s",
+    "moods": ["cozy", "funny"],
+    "genres": [35, 10749, 10751],
+    "yearFrom": 1990,
+    "yearTo": 1999
+  },
+  {
+    "q": "The Matrix",
+    "moods": [],
+    "yearFrom": null
+  },
+  {
+    "q": "something tense and rainy",
+    "moods": ["cozy", "tense"]
+  }
+]
